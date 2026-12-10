@@ -1,0 +1,7 @@
+images/
+images.zip
+models/
+*.csv
+.venv/
+.idea/
+__pycache__/

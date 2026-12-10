@@ -1,3 +1,4 @@
+import logging
 import tkinter as tk
 
 import numpy as np
@@ -8,41 +9,45 @@ from PIL import Image, ImageTk
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.metrics import silhouette_score
 
-from image_type_classifier import DISPLAY_SIZE, IMAGES_DIR, load_model, predict_listing
+from image_type_classifier import DEVICE, DISPLAY_SIZE, IMAGES_DIR, NORMALIZE, load_model, predict_listing
+from util import set_logging
 
 # SECTION globals
+INTERIOR_LABEL = "interior_other"
 MIN_CLUSTERS = 2
 MAX_CLUSTERS = 15
+EXAMPLE_LISTING_ID = "44408796"
+logger = logging.getLogger("room_clusterer")
 
 
 # SECTION embeddings
 def extract_interior_embeddings(listing_id: str, df_preds: pd.DataFrame) -> tuple[list[str], np.ndarray]:
-    """Extract 512-dim ResNet backbone embeddings for all interior images in a listing.
+    """Extract 2048-dim ResNet-50 embeddings for the photos of a listing predicted as INTERIOR_LABEL.
 
-    Filters df_preds to interior images, loads each tensor from disk, and passes
-    it through the ResNet backbone with the classification head replaced by Identity.
+    Loads the trained classifier and replaces its fc layer with Identity, so the model returns
+    the pooled backbone features instead of class scores.
 
     Args:
-        listing_id: Listing subfolder name under IMAGES_DIR.
+        listing_id: Listing folder name under IMAGES_DIR.
         df_preds: Predictions DataFrame as returned by predict_listing().
 
     Returns:
-        Tuple of (hashes, embeddings) where embeddings has shape (N, 512).
+        Tuple of (hashes, embeddings) where embeddings has shape (N, 2048).
     """
-    df_interior = df_preds[df_preds["predicted_label"] == "interior"].reset_index(drop=True)
+    df_interior = df_preds[df_preds["predicted_label"] == INTERIOR_LABEL].reset_index(drop=True)
+    logger.info(f"Photos predicted as {INTERIOR_LABEL} in listing {listing_id}: {len(df_interior)} of {len(df_preds)}")
 
     backbone = load_model()
     backbone.fc = nn.Identity()
-    backbone.eval()
 
     hashes = []
     embeddings = []
 
     with torch.no_grad():
-        for _, row in df_interior.iterrows():
-            tensor = torch.load(f"{IMAGES_DIR}/{listing_id}/{row['hash']}.pt", weights_only=True).unsqueeze(0)
-            embedding = backbone(tensor).squeeze(0).numpy()
-            hashes.append(row["hash"])
+        for image_hash in df_interior["hash"]:
+            tensor = torch.load(f"{IMAGES_DIR}/{listing_id}/{image_hash}.pt", weights_only=True)
+            embedding = backbone(NORMALIZE(tensor).unsqueeze(0).to(DEVICE)).squeeze(0).cpu().numpy()
+            hashes.append(image_hash)
             embeddings.append(embedding)
 
     return hashes, np.array(embeddings)
@@ -57,7 +62,7 @@ def find_optimal_k(embeddings: np.ndarray) -> int:
     count is too low to sweep.
 
     Args:
-        embeddings: Array of shape (N, 512) containing image embeddings.
+        embeddings: Array of shape (N, 2048) containing image embeddings, with N >= 2.
 
     Returns:
         Optimal number of clusters K.
@@ -88,7 +93,7 @@ def cluster_rooms(hashes: list[str], embeddings: np.ndarray, k: int) -> pd.DataF
 
     Args:
         hashes: List of image hash strings matching the rows of embeddings.
-        embeddings: Array of shape (N, 512) containing image embeddings.
+        embeddings: Array of shape (N, 2048) containing image embeddings.
         k: Number of clusters.
 
     Returns:
@@ -107,32 +112,14 @@ def cluster_rooms(hashes: list[str], embeddings: np.ndarray, k: int) -> pd.DataF
     return df_clusters
 
 
-# SECTION utilities
-def show_image(listing_id: str, image_hash: str) -> None:
-    """Display a single saved tensor in a tkinter window.
-
-    Args:
-        listing_id: Listing subfolder name under IMAGES_DIR.
-        image_hash: 10-character hash stem of the .pt file to display.
-    """
-    tensor = torch.load(f"{IMAGES_DIR}/{listing_id}/{image_hash}.pt", weights_only=True)
-    arr = (tensor.permute(1, 2, 0).numpy() * 255).astype("uint8")
-    root = tk.Tk()
-    root.title(f"{listing_id} / {image_hash}")
-    photo = ImageTk.PhotoImage(Image.fromarray(arr).resize((DISPLAY_SIZE, DISPLAY_SIZE), Image.Resampling.LANCZOS))
-    img_label = tk.Label(root, image=photo)
-    img_label.image = photo
-    img_label.pack()
-    root.mainloop()
-
-
 # SECTION inference
 def get_room_representatives(listing_id: str) -> pd.DataFrame:
     """Run the full clustering pipeline for a listing.
 
-    Classifies all images in the listing, filters to interior, extracts embeddings,
-    finds the optimal number of room clusters, and returns cluster assignments
-    with one representative flagged per room.
+    Classifies all images in the listing, keeps the INTERIOR_LABEL photos, extracts embeddings,
+    finds the optimal number of room clusters, and returns cluster assignments with one
+    representative flagged per room. With fewer than 2 interior photos there is nothing to
+    cluster, so each photo becomes its own room.
 
     Args:
         listing_id: Listing subfolder name under IMAGES_DIR.
@@ -142,20 +129,24 @@ def get_room_representatives(listing_id: str) -> pd.DataFrame:
     """
     df_preds = predict_listing(listing_id)
     hashes, embeddings = extract_interior_embeddings(listing_id, df_preds)
+    if len(hashes) < 2:
+        return pd.DataFrame({"hash": hashes, "cluster": range(len(hashes)), "is_representative": True})
+
     k = find_optimal_k(embeddings)
-    print(f"Optimal clusters for listing {listing_id}: {k}")
+    logger.info(f"Optimal clusters for listing {listing_id}: {k}")
     return cluster_rooms(hashes, embeddings, k)
 
 
-def browse_clusters(listing_id: str) -> None:
-    """Show one representative image per room cluster in a tkinter window.
+def browse_clusters(listing_id: str, df_clusters: pd.DataFrame) -> None:
+    """Show every clustered photo of a listing in a tkinter window, grouped by cluster.
+
+    Within a cluster the representative comes first.
 
     Args:
         listing_id: Listing subfolder name under IMAGES_DIR.
+        df_clusters: Cluster assignments as returned by get_room_representatives().
     """
-    df_clusters = get_room_representatives(listing_id)
-    df_reps = df_clusters.sort_values('cluster').reset_index(drop=True)
-    # df_reps = df_clusters[df_clusters["is_representative"]].reset_index(drop=True)
+    df_sorted = df_clusters.sort_values(["cluster", "is_representative"], ascending=[True, False]).reset_index(drop=True)
     current = [0]
 
     root = tk.Tk()
@@ -174,18 +165,19 @@ def browse_clusters(listing_id: str) -> None:
     btn_frame.pack(pady=10)
 
     def show_current():
-        if current[0] >= len(df_reps):
+        if current[0] >= len(df_sorted):
             root.destroy()
             return
-        row = df_reps.iloc[current[0]]
+        row = df_sorted.iloc[current[0]]
         cluster_size = int((df_clusters["cluster"] == row["cluster"]).sum())
         tensor = torch.load(f"{IMAGES_DIR}/{listing_id}/{row['hash']}.pt", weights_only=True)
         arr = (tensor.permute(1, 2, 0).numpy() * 255).astype("uint8")
         photo = ImageTk.PhotoImage(Image.fromarray(arr).resize((DISPLAY_SIZE, DISPLAY_SIZE), Image.Resampling.LANCZOS))
         img_label.config(image=photo)
         img_label.image = photo
-        info_var.set(f"Room {int(row['cluster']) + 1}  ({cluster_size} image{'s' if cluster_size != 1 else ''})")
-        progress_var.set(f"{current[0] + 1} / {len(df_reps)} rooms ({row['hash']})")
+        representative = ", representative" if row["is_representative"] else ""
+        info_var.set(f"Room {int(row['cluster']) + 1}  ({cluster_size} image{'s' if cluster_size != 1 else ''}{representative})")
+        progress_var.set(f"{current[0] + 1} / {len(df_sorted)} images ({row['hash']})")
 
     def advance(_=None):
         current[0] += 1
@@ -199,9 +191,10 @@ def browse_clusters(listing_id: str) -> None:
     root.mainloop()
 
 
+# SECTION main
 if __name__ == "__main__":
-    listing_id = '44408796'
-    df_clusters = get_room_representatives(listing_id)
-    print(df_clusters.to_string())
-    browse_clusters(listing_id)
-    show_image(listing_id, '8760550ac6')
+    log_file = set_logging("room_clusterer")
+    logger.info(f"Clustering listing {EXAMPLE_LISTING_ID}, logging to {log_file}")
+    df_clusters = get_room_representatives(EXAMPLE_LISTING_ID)
+    logger.info(f"Cluster assignments:\n{df_clusters.to_string()}")
+    browse_clusters(EXAMPLE_LISTING_ID, df_clusters)

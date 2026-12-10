@@ -1,62 +1,61 @@
+import logging
 import os
+import threading
 import tkinter as tk
-import datetime
+from concurrent.futures import ThreadPoolExecutor
 
-import pyperclip
 import pandas as pd
+import pyperclip
 import torch
 import torch.nn as nn
 from PIL import Image, ImageTk
 from sklearn.metrics import confusion_matrix, f1_score, precision_score, recall_score
-from sklearn.model_selection import train_test_split
+from sklearn.model_selection import StratifiedGroupKFold
 from torch.utils.data import DataLoader, Dataset, WeightedRandomSampler
-from torchvision import models
-from concurrent.futures import ThreadPoolExecutor, as_completed
-import threading
+from torchvision import models, transforms
 
 from image_config import IMAGE_CLASSES
+from util import set_logging
 
 # SECTION globals
 IMAGES_DIR = "images"
 MODELS_DIR = "models"
 LABELS_CSV = "image_labels.csv"
-PRETRAINED_MODEL = models.resnet18(weights="IMAGENET1K_V1")
-PRETRAINED_MODEL = models.resnet50(weights="IMAGENET1K_V2")
 MODEL_PATH = os.path.join(MODELS_DIR, "image_type_classifier.pth")
 EPOCHS = 30
 BATCH_SIZE = 16
-LR = 1e-3
-VAL_SPLIT = 0.2
+LR_HEAD = 1e-3
+LR_LAYER4 = 1e-4  # lower than the new head, so the pretrained block adapts without losing its ImageNet features
+SPLIT_FOLDS = 5  # 1 of 5 listing folds goes to test, then 1 of 5 of the rest to val: about 64/16/20
 RANDOM_STATE = 23
 NUM_CLASSES = len(IMAGE_CLASSES)
 LABEL_MAP = {label: idx for idx, label in enumerate(IMAGE_CLASSES)}
 LABEL_MAP_INV = {idx: label for label, idx in LABEL_MAP.items()}
 DISPLAY_SIZE = 672
 DEVICE = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-print(f'{DEVICE = }')
+# The saved tensors hold pixel values in [0, 1]; the pretrained ResNet-50 expects ImageNet statistics.
+NORMALIZE = transforms.Normalize(mean=[0.485, 0.456, 0.406], std=[0.229, 0.224, 0.225])
+logger = logging.getLogger("image_type_classifier")
 
 
+# SECTION data
 class ImageTypeDataset(Dataset):
-    """Dataset of funda listing images labelled by image type.
+    """Labelled listing photos, read from their saved tensors and normalized for ResNet-50.
 
     Args:
-        records: List of (url, listing_id, label) tuples where label is an int index into LABEL_MAP.
+        df: Labels DataFrame with columns listing_id, hash and label (int index into LABEL_MAP).
     """
 
-    def __init__(self, records: list[tuple[str, str, int, str]]):
-        self.records = records
+    def __init__(self, df: pd.DataFrame):
+        self.records = list(df[["listing_id", "hash", "label"]].itertuples(index=False, name=None))
 
     def __len__(self) -> int:
         return len(self.records)
 
     def __getitem__(self, idx: int) -> tuple[torch.Tensor, int]:
-        url, listing_id, label, hash = self.records[idx]
-        tensor = torch.load(f"{IMAGES_DIR}/{listing_id}/{hash}.pt", weights_only=True)
-        return tensor, label
-
-
-def now():
-    return f'{datetime.datetime.now().strftime("%H:%M:%S")}\t\t'
+        listing_id, image_hash, label = self.records[idx]
+        tensor = torch.load(f"{IMAGES_DIR}/{listing_id}/{image_hash}.pt", weights_only=True)
+        return NORMALIZE(tensor), label
 
 
 def load_labels() -> pd.DataFrame:
@@ -66,66 +65,117 @@ def load_labels() -> pd.DataFrame:
     and maps string image_label values to integer class indices via LABEL_MAP.
 
     Returns:
-        DataFrame with columns url, image_label, listing_id, label (int).
+        DataFrame with columns url, image_label, listing_id, hash, label (int).
     """
-    df = pd.read_csv(LABELS_CSV)
+    df = pd.read_csv(LABELS_CSV, dtype={"hash": str, "listing_id": str})
+    logger.info(f"Labels read: {df.shape}, unique url: {df['url'].nunique()}, unique listing_id: {df['listing_id'].nunique()}")
     df = df.drop_duplicates(subset="url")
     df = df[df.apply(
         lambda row: os.path.exists(f"{IMAGES_DIR}/{row['listing_id']}/{row['hash']}.pt"),
         axis=1,
     )].copy()
+    logger.info(f"After dedupe and tensor check: {df.shape}, unique listing_id: {df['listing_id'].nunique()}")
     df["label"] = df["image_label"].map(LABEL_MAP).astype(int)
     return df.reset_index(drop=True)
 
 
-# SECTION model
-def build_model() -> nn.Module:
-    """Load pretrained ResNet-18 with a NUM_CLASSES head replacing the original classifier.
+def hold_out_fold(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Hold out one fold of split groups, stratified on label.
 
-    The backbone is fully frozen; only the final linear layer is trainable.
+    StratifiedGroupKFold keeps all photos with the same split_group in the same fold and assigns
+    groups to folds so that each fold's class proportions stay close to those of df.
+
+    Args:
+        df: Labels DataFrame with columns split_group and label.
 
     Returns:
-        Model moved to DEVICE.
+        Tuple of (df_rest, df_fold), where df_fold holds about 1 / SPLIT_FOLDS of the rows.
     """
-    model = PRETRAINED_MODEL
-    for param in model.parameters():
-        param.requires_grad = False
-    model.fc = nn.Linear(model.fc.in_features, NUM_CLASSES)
-    return model.to(DEVICE)
+    splitter = StratifiedGroupKFold(n_splits=SPLIT_FOLDS, shuffle=True, random_state=RANDOM_STATE)
+    idx_rest, idx_fold = next(splitter.split(df, y=df["label"], groups=df["split_group"]))
+    return df.iloc[idx_rest], df.iloc[idx_fold]
 
 
-def build_loaders(df: pd.DataFrame) -> tuple[DataLoader, DataLoader]:
-    """Split labels into train/val and build DataLoaders.
+def split_labels(df: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Split labelled photos into train, val and test sets by listing, stratified on label.
 
-    Uses a WeightedRandomSampler on the training set so each batch sees
-    roughly equal numbers of each image type, compensating for the
-    natural class imbalance in funda listings.
+    All photos of a listing land in the same set, so two photos of the same house never end up
+    on both the training and the evaluation side. Folders whose name is not a numeric listing ID
+    (balcony, banner, garden, house) hold loose photos from many listings; each of those photos
+    forms its own group. One fold goes to test, then one fold of the rest goes to val.
 
     Args:
         df: Cleaned labels DataFrame as returned by load_labels().
 
     Returns:
-        Tuple of (loader_train, loader_val).
+        Tuple of (df_train, df_val, df_test), each with an added split_group column.
     """
-    df_train, df_val = train_test_split(
-        df, test_size=VAL_SPLIT, stratify=df["label"], random_state=RANDOM_STATE
-    )
+    df = df.copy()
+    df["split_group"] = df["listing_id"].where(df["listing_id"].str.isdigit(), df["hash"])
+    logger.info(f"Before split: {df.shape}, unique listing_id: {df['listing_id'].nunique()}, unique split_group: {df['split_group'].nunique()}")
+    df_rest, df_test = hold_out_fold(df)
+    df_train, df_val = hold_out_fold(df_rest)
+    for name, df_split in [("train", df_train), ("val", df_val), ("test", df_test)]:
+        logger.info(f"After split, {name}: {df_split.shape}, unique listing_id: {df_split['listing_id'].nunique()}")
 
-    dataset_train = ImageTypeDataset(list(zip(df_train["url"], df_train["listing_id"], df_train["label"], df_train['hash'])))
-    dataset_val = ImageTypeDataset(list(zip(df_val["url"], df_val["listing_id"], df_val["label"], df_val['hash'])))
+    df_counts = pd.DataFrame({
+        "train": df_train["image_label"].value_counts(),
+        "val": df_val["image_label"].value_counts(),
+        "test": df_test["image_label"].value_counts(),
+    }).fillna(0).astype(int)
+    logger.info(f"Photos per class and split:\n{df_counts.to_string()}")
+    return df_train, df_val, df_test
 
+
+def build_loaders(
+    df_train: pd.DataFrame, df_val: pd.DataFrame, df_test: pd.DataFrame
+) -> tuple[DataLoader, DataLoader, DataLoader]:
+    """Build DataLoaders for the train, val and test sets.
+
+    The training loader uses a WeightedRandomSampler so each batch sees roughly equal numbers
+    of each image type, compensating for the class imbalance in listing photos. Val and test
+    keep their own class distribution and a fixed order.
+
+    Args:
+        df_train: Training split as returned by split_labels().
+        df_val: Validation split as returned by split_labels().
+        df_test: Test split as returned by split_labels().
+
+    Returns:
+        Tuple of (loader_train, loader_val, loader_test).
+    """
     class_counts = df_train["label"].value_counts().sort_index()
     sample_weights = torch.DoubleTensor(df_train["label"].map(1.0 / class_counts).values.copy())
     sampler = WeightedRandomSampler(sample_weights, num_samples=len(sample_weights), replacement=True)
 
-    loader_train = DataLoader(dataset_train, batch_size=BATCH_SIZE, sampler=sampler)
-    loader_val = DataLoader(dataset_val, batch_size=BATCH_SIZE, shuffle=False)
-    return loader_train, loader_val
+    loader_train = DataLoader(ImageTypeDataset(df_train), batch_size=BATCH_SIZE, sampler=sampler)
+    loader_val = DataLoader(ImageTypeDataset(df_val), batch_size=BATCH_SIZE, shuffle=False)
+    loader_test = DataLoader(ImageTypeDataset(df_test), batch_size=BATCH_SIZE, shuffle=False)
+    return loader_train, loader_val, loader_test
+
+
+# SECTION model
+def build_model() -> nn.Module:
+    """Build an ImageNet-pretrained ResNet-50 with a NUM_CLASSES output layer.
+
+    All weights are frozen except the last residual block (layer4) and the new final
+    linear layer (fc); those two are what training updates.
+
+    Returns:
+        Model moved to DEVICE.
+    """
+    model = models.resnet50(weights="IMAGENET1K_V2")
+    for param in model.parameters():
+        param.requires_grad = False
+    for param in model.layer4.parameters():
+        param.requires_grad = True
+    model.fc = nn.Linear(model.fc.in_features, NUM_CLASSES)
+    return model.to(DEVICE)
 
 
 # SECTION training
 def evaluate(model: nn.Module, loader: DataLoader, verbose: bool = True) -> float:
-    """Evaluate the model on a DataLoader and return macro F1 score.
+    """Evaluate the model on a DataLoader and return the macro F1 score.
 
     Args:
         model: Trained or partially trained model.
@@ -133,7 +183,7 @@ def evaluate(model: nn.Module, loader: DataLoader, verbose: bool = True) -> floa
         verbose: If True, print confusion matrix, precision, recall, and F1.
 
     Returns:
-        Macro F1 score across all three classes.
+        Macro F1 score over the classes present in the labels or predictions.
     """
     model.eval()
     all_preds, all_labels = [], []
@@ -145,29 +195,32 @@ def evaluate(model: nn.Module, loader: DataLoader, verbose: bool = True) -> floa
 
     f1 = f1_score(all_labels, all_preds, average="macro", zero_division=0)
     if verbose:
-        cm = confusion_matrix(all_labels, all_preds)
-        labels = [LABEL_MAP_INV[i] for i in range(NUM_CLASSES)]
-        df_cm = pd.DataFrame(cm, index=[f'true_{l}' for l in labels], columns=labels)
-        print(df_cm.to_string())
-        print(f"Precision: {precision_score(all_labels, all_preds, average='macro', zero_division=0):.4f}")
-        print(f"Recall:    {recall_score(all_labels, all_preds, average='macro', zero_division=0):.4f}")
-        print(f"F1:        {f1:.4f}")
+        cm = confusion_matrix(all_labels, all_preds, labels=list(range(NUM_CLASSES)))
+        class_names = [LABEL_MAP_INV[i] for i in range(NUM_CLASSES)]
+        df_cm = pd.DataFrame(cm, index=[f"true_{name}" for name in class_names], columns=class_names)
+        precision = precision_score(all_labels, all_preds, average="macro", zero_division=0)
+        recall = recall_score(all_labels, all_preds, average="macro", zero_division=0)
+        logger.info(f"Confusion matrix:\n{df_cm.to_string()}")
+        logger.info(f"Precision: {precision:.4f}  Recall: {recall:.4f}  F1: {f1:.4f}")
     return f1
 
 
 def train(model: nn.Module, loader_train: DataLoader, loader_val: DataLoader) -> nn.Module:
-    """Train the model and save the best checkpoint by val macro F1 to MODEL_PATH.
+    """Train layer4 and fc, saving the checkpoint with the best val macro F1 to MODEL_PATH.
 
     Args:
-        model: Model to train (only model.fc parameters are updated).
+        model: Model as returned by build_model().
         loader_train: Training DataLoader.
-        loader_val: Validation DataLoader used to track the best checkpoint.
+        loader_val: Validation DataLoader used to pick the best checkpoint.
 
     Returns:
         Model loaded with the best checkpoint weights.
     """
     os.makedirs(MODELS_DIR, exist_ok=True)
-    optimizer = torch.optim.Adam(model.fc.parameters(), lr=LR)
+    optimizer = torch.optim.Adam([
+        {"params": model.layer4.parameters(), "lr": LR_LAYER4},
+        {"params": model.fc.parameters(), "lr": LR_HEAD},
+    ])
     criterion = nn.CrossEntropyLoss()
     best_f1 = 0.0
 
@@ -183,14 +236,14 @@ def train(model: nn.Module, loader_train: DataLoader, loader_val: DataLoader) ->
             total_loss += loss.item()
 
         val_f1 = evaluate(model, loader_val, verbose=True)
-        print(f"Epoch {epoch + 1:>2}/{EPOCHS} — loss: {total_loss / len(loader_train):.4f}  val F1: {val_f1:.4f}")
+        logger.info(f"Epoch {epoch + 1:>2}/{EPOCHS} — loss: {total_loss / len(loader_train):.4f}  val F1: {val_f1:.4f}")
 
         if val_f1 > best_f1:
             best_f1 = val_f1
             torch.save(model.state_dict(), MODEL_PATH)
-            print(f"  → saved (F1={val_f1:.4f})")
+            logger.info(f"Saved checkpoint to {MODEL_PATH} (val F1={val_f1:.4f})")
 
-    print(f"\nBest val F1: {best_f1:.4f}")
+    logger.info(f"Best val F1: {best_f1:.4f}")
     model.load_state_dict(torch.load(MODEL_PATH, weights_only=True))
     return model
 
@@ -208,15 +261,25 @@ def load_model() -> nn.Module:
     return model
 
 
-def predict_listing(listing_id: str | list[str], model: nn.Module | None = None) -> pd.DataFrame:
-    """Run the classifier on all saved tensors for one or more listings."""
+def predict_listing(listing_id: str | int | list[str | int], model: nn.Module | None = None) -> pd.DataFrame:
+    """Classify every saved tensor of one or more listings.
+
+    Listings run in parallel threads; within a listing the photos go through the model one at a time.
+
+    Args:
+        listing_id: One listing ID or a list of them, each with a folder under IMAGES_DIR.
+        model: Model to predict with. Loaded from MODEL_PATH when None.
+
+    Returns:
+        DataFrame with one row per photo and columns listing_id, hash, predicted_label, confidence.
+    """
     if model is None:
         model = load_model()
-    if isinstance(listing_id, str):
+    if not isinstance(listing_id, list):
         listing_id = [listing_id]
 
     n = len(listing_id)
-    print(f'{now()}Starting predictions')
+    logger.info(f"Starting predictions for {n} listing(s)")
     completed = [0]
     lock = threading.Lock()
 
@@ -225,10 +288,10 @@ def predict_listing(listing_id: str | list[str], model: nn.Module | None = None)
         folder = os.path.join(IMAGES_DIR, str(lid))
         pt_files = sorted(f for f in os.listdir(folder) if f.endswith(".pt"))
 
-        with torch.no_grad():  # ← ADD THIS
+        with torch.no_grad():
             for filename in pt_files:
-                tensor = torch.load(os.path.join(folder, filename), weights_only=True).unsqueeze(0).to(DEVICE)
-                probs = torch.softmax(model(tensor), dim=1).squeeze(0)
+                tensor = torch.load(os.path.join(folder, filename), weights_only=True)
+                probs = torch.softmax(model(NORMALIZE(tensor).unsqueeze(0).to(DEVICE)), dim=1).squeeze(0)
                 pred_idx = int(probs.argmax().item())
                 current_rows.append({
                     "listing_id": lid,
@@ -239,7 +302,7 @@ def predict_listing(listing_id: str | list[str], model: nn.Module | None = None)
 
         with lock:
             completed[0] += 1
-            print(f'{now()}({completed[0]}/{n}) Completed listing {lid}')
+            logger.info(f"({completed[0]}/{n}) Completed listing {lid}")
 
         return current_rows
 
@@ -253,54 +316,55 @@ def predict_listing(listing_id: str | list[str], model: nn.Module | None = None)
 def filter_predictions(
     df_preds: pd.DataFrame,
     df_labels: pd.DataFrame | None = None,
-    filter_actual_labels=None,
-    filter_predicted_labels=None,
+    filter_actual_labels: str | tuple[str, ...] | list[str] | None = None,
+    filter_predicted_labels: str | tuple[str, ...] | list[str] | None = None,
     show_wrong_only: bool = False,
     min_confidence: float | None = None,
 ) -> pd.DataFrame:
-    """Attach true labels to predictions and filter by predicted label, confidence, and correctness.
+    """Attach true labels to predictions and filter by label, confidence, and correctness.
 
-    Predictions whose hash has no matching row in df_labels (images that were never manually
-    labelled) are kept and assigned the sentinel true label "unlabelled" rather than being
-    dropped, since they always count as a mismatch under show_wrong_only and are worth reviewing.
+    Predictions whose hash has no row in df_labels (photos that were never labelled) are kept
+    with the true label "unlabelled". Select them with filter_actual_labels="unlabelled".
+    show_wrong_only leaves them out, because they have no true label to compare with.
 
     Args:
         df_preds: DataFrame as returned by predict_listing(), with columns listing_id, hash,
             predicted_label, confidence.
         df_labels: Optional DataFrame as returned by load_labels(), merged in on hash to attach
-            the true image_label. Required when show_wrong_only=True.
-        show_labels: If set, only keep rows whose predicted_label is in this collection.
-        show_wrong_only: If True, only keep rows where predicted_label differs from image_label.
+            the true image_label and the url. Required with filter_actual_labels or show_wrong_only.
+        filter_actual_labels: If set, only keep rows whose image_label is this label or one of these labels.
+        filter_predicted_labels: If set, only keep rows whose predicted_label is this label or one of these labels.
+        show_wrong_only: If True, only keep labelled rows where predicted_label differs from image_label.
         min_confidence: If set, only keep rows with confidence >= this value.
 
     Returns:
-        Filtered DataFrame, with an added image_label column when df_labels is given.
+        Filtered DataFrame, with added image_label and url columns when df_labels is given.
     """
-    if show_wrong_only and df_labels is None:
-        raise ValueError("df_labels is required when show_wrong_only=True")
+    if (show_wrong_only or filter_actual_labels is not None) and df_labels is None:
+        raise ValueError("df_labels is required with filter_actual_labels or show_wrong_only")
 
     df_preds = df_preds.copy()
 
     if df_labels is not None:
-        print(f"Before merge — df_preds: {df_preds.shape}, unique hash: {df_preds['hash'].nunique()}, NaN hash: {df_preds['hash'].isna().sum()}")
-        print(f"Before merge — df_labels: {df_labels.shape}, unique hash: {df_labels['hash'].nunique()}, NaN hash: {df_labels['hash'].isna().sum()}")
+        logger.info(f"Before merge — df_preds: {df_preds.shape}, unique hash: {df_preds['hash'].nunique()}, NaN hash: {df_preds['hash'].isna().sum()}")
+        logger.info(f"Before merge — df_labels: {df_labels.shape}, unique hash: {df_labels['hash'].nunique()}, NaN hash: {df_labels['hash'].isna().sum()}")
         df_preds = df_preds.merge(df_labels[['hash', 'image_label', 'url']], on='hash', how='left')
         df_preds['image_label'] = df_preds['image_label'].fillna('unlabelled')
-        print(f"After merge — df_preds: {df_preds.shape}, unlabelled rows: {(df_preds['image_label'] == 'unlabelled').sum()}")
+        logger.info(f"After merge — df_preds: {df_preds.shape}, unlabelled rows: {(df_preds['image_label'] == 'unlabelled').sum()}")
 
     if filter_actual_labels is not None:
         if isinstance(filter_actual_labels, str):
             filter_actual_labels = (filter_actual_labels,)
-        print(f'Before filter for {filter_actual_labels = }: {df_preds.shape}')
+        logger.info(f'Before filter for {filter_actual_labels = }: {df_preds.shape}')
         df_preds = df_preds.loc[df_preds['image_label'].isin(filter_actual_labels)]
-        print(f'Before filter for {filter_actual_labels = }: {df_preds.shape}')
+        logger.info(f'After filter for {filter_actual_labels = }: {df_preds.shape}')
 
     if filter_predicted_labels is not None:
         if isinstance(filter_predicted_labels, str):
             filter_predicted_labels = (filter_predicted_labels,)
-        print(f'Before filter for {filter_predicted_labels = }: {df_preds.shape}')
+        logger.info(f'Before filter for {filter_predicted_labels = }: {df_preds.shape}')
         df_preds = df_preds.loc[df_preds['predicted_label'].isin(filter_predicted_labels)]
-        print(f'Before filter for {filter_predicted_labels = }: {df_preds.shape}')
+        logger.info(f'After filter for {filter_predicted_labels = }: {df_preds.shape}')
 
     if min_confidence is not None:
         df_preds = df_preds.loc[df_preds['confidence'] >= min_confidence]
@@ -383,8 +447,6 @@ def browse_predictions(
         row = df_preds.iloc[current[0]]
         pyperclip.copy(f'{row["url"]},{row["image_label"]},{row["listing_id"]},{row["hash"]}')
 
-
-
     tk.Button(btn_frame, text="Next (n / →)", width=15, command=advance).pack()
     root.bind("n", advance)
     root.bind("<Right>", advance)
@@ -400,27 +462,22 @@ def browse_predictions(
     root.mainloop()
 
 
-def listing_specific_browsing():
-    listing_id = '44408796'
+def browse_listing(listing_id: str) -> None:
+    """Classify all photos of one listing and browse them from lowest to highest confidence.
+
+    Args:
+        listing_id: Listing folder name under IMAGES_DIR.
+    """
     df_preds = predict_listing(listing_id)
     browse_predictions(df_preds, sort_by='confidence')
 
 
-def loading_training_pipeline():
-    # training the model
-    df = load_labels()
-    print(f"Dataset: {len(df)} images")
-    print(df["image_label"].value_counts().to_string())
+def browse_mispredictions() -> None:
+    """Classify all labelled listings and browse two review sets, one window after the other.
 
-    loader_train, loader_val = build_loaders(df)
-    model = build_model()
-    model = train(model, loader_train, loader_val)
-
-    print("\nFinal evaluation on validation set:")
-    evaluate(model, loader_val)
-
-
-def browse_mispredictions():
+    The first window shows unlabelled photos predicted with confidence >= 0.75, the second
+    shows labelled photos the model got wrong with confidence >= 0.75.
+    """
     df_labels = load_labels()
     listing_ids = df_labels['listing_id'].unique().tolist()
     df_preds = predict_listing(listing_ids)
@@ -432,7 +489,14 @@ def browse_mispredictions():
     browse_predictions(df_preds_filtered, sort_by='confidence')
 
 
+# SECTION main
 if __name__ == "__main__":
-    pass
-    1/0
-    loading_training_pipeline()
+    log_file = set_logging("image_type_classifier")
+    logger.info(f"Training on {DEVICE}, logging to {log_file}")
+    df_labels = load_labels()
+    df_train, df_val, df_test = split_labels(df_labels)
+    loader_train, loader_val, loader_test = build_loaders(df_train, df_val, df_test)
+    model = train(build_model(), loader_train, loader_val)
+
+    logger.info("Final evaluation on the test set")
+    f1_test = evaluate(model, loader_test)

@@ -30,9 +30,7 @@ Each file imports only from files on a lower level:
 | 2 | `model.py` | the ResNet-50, loading the checkpoint, `predict_listing` |
 | 3 | `labeling.py`, `train.py`, `predict.py`, `room_clusterer.py` | the scripts you run |
 
-## Where to start
-
-Read the main block at the bottom of `train.py`. It runs the whole training flow: `load_labels` (from `image_tensors.py`), `split_labels`, `build_loaders`, `build_model` (from `model.py`) and `train`, then `evaluate` on the test set.
+Start with the main block of `train.py`: it runs the training flow in order, from `load_labels` to `evaluate` on the test set.
 
 ## Data
 

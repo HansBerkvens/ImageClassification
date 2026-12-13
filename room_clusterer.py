@@ -5,11 +5,11 @@ import numpy as np
 import pandas as pd
 import torch
 import torch.nn as nn
-from PIL import Image, ImageTk
 from sklearn.cluster import AgglomerativeClustering
 from sklearn.metrics import silhouette_score
 
-from image_type_classifier import DEVICE, DISPLAY_SIZE, IMAGES_DIR, NORMALIZE, load_model, predict_listing
+from image_tensors import load_image_tensor, tensor_to_photo
+from model import DEVICE, NORMALIZE, load_model, predict_listing
 from util import set_logging
 
 # SECTION globals
@@ -45,7 +45,7 @@ def extract_interior_embeddings(listing_id: str, df_preds: pd.DataFrame) -> tupl
 
     with torch.no_grad():
         for image_hash in df_interior["hash"]:
-            tensor = torch.load(f"{IMAGES_DIR}/{listing_id}/{image_hash}.pt", weights_only=True)
+            tensor = load_image_tensor(listing_id, image_hash)
             embedding = backbone(NORMALIZE(tensor).unsqueeze(0).to(DEVICE)).squeeze(0).cpu().numpy()
             hashes.append(image_hash)
             embeddings.append(embedding)
@@ -113,7 +113,7 @@ def cluster_rooms(hashes: list[str], embeddings: np.ndarray, k: int) -> pd.DataF
 
 
 # SECTION inference
-def get_room_representatives(listing_id: str) -> pd.DataFrame:
+def cluster_listing_rooms(listing_id: str) -> pd.DataFrame:
     """Run the full clustering pipeline for a listing.
 
     Classifies all images in the listing, keeps the INTERIOR_LABEL photos, extracts embeddings,
@@ -144,7 +144,7 @@ def browse_clusters(listing_id: str, df_clusters: pd.DataFrame) -> None:
 
     Args:
         listing_id: Listing subfolder name under IMAGES_DIR.
-        df_clusters: Cluster assignments as returned by get_room_representatives().
+        df_clusters: Cluster assignments as returned by cluster_listing_rooms().
     """
     df_sorted = df_clusters.sort_values(["cluster", "is_representative"], ascending=[True, False]).reset_index(drop=True)
     current = [0]
@@ -170,9 +170,7 @@ def browse_clusters(listing_id: str, df_clusters: pd.DataFrame) -> None:
             return
         row = df_sorted.iloc[current[0]]
         cluster_size = int((df_clusters["cluster"] == row["cluster"]).sum())
-        tensor = torch.load(f"{IMAGES_DIR}/{listing_id}/{row['hash']}.pt", weights_only=True)
-        arr = (tensor.permute(1, 2, 0).numpy() * 255).astype("uint8")
-        photo = ImageTk.PhotoImage(Image.fromarray(arr).resize((DISPLAY_SIZE, DISPLAY_SIZE), Image.Resampling.LANCZOS))
+        photo = tensor_to_photo(load_image_tensor(listing_id, row['hash']))
         img_label.config(image=photo)
         img_label.image = photo
         representative = ", representative" if row["is_representative"] else ""
@@ -195,6 +193,6 @@ def browse_clusters(listing_id: str, df_clusters: pd.DataFrame) -> None:
 if __name__ == "__main__":
     log_file = set_logging("room_clusterer")
     logger.info(f"Clustering listing {EXAMPLE_LISTING_ID}, logging to {log_file}")
-    df_clusters = get_room_representatives(EXAMPLE_LISTING_ID)
+    df_clusters = cluster_listing_rooms(EXAMPLE_LISTING_ID)
     logger.info(f"Cluster assignments:\n{df_clusters.to_string()}")
     browse_clusters(EXAMPLE_LISTING_ID, df_clusters)
